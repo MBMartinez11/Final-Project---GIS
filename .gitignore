@@ -1,0 +1,12 @@
+# Raw GIS data (too large for GitHub; kept locally only)
+data_raw/
+
+# R session files
+.RData
+.Rhistory
+.Rproj.user/
+
+# Quarto / rendering caches
+/.quarto/
+*_files/
+*_cache/
