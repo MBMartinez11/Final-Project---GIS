@@ -1,0 +1,466 @@
+---
+title: "Rainfall and Conflict in the Sahel"
+author: "Marcus Martinez"
+date: today
+format:
+  html:
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+## Introduction
+
+Water scarcity and conflict are often discussed together in international security and hydropolitics, especially in regions where livelihoods depend heavily on rainfall, agriculture, and pastoral movement. The Sahel is a useful region for studying this relationship because it combines major rainfall variation with recurring conflict events across national borders. This project uses GIS methods to examine whether average rainfall is associated with the spatial distribution of conflict events, and whether that relationship remains after accounting for spatial clustering. To keep the analysis below the country level, I aggregate UCDP point events to a 100 km hexagonal grid and use zonal statistics to summarize CHIRPS rainfall within each grid cell. This allows the project to test the expected rainfall-conflict relationship at a subnational scale while also using spatial statistics to examine whether that relationship holds after accounting for neighboring conflict patterns.
+
+## Research Question
+
+To what extent is average annual rainfall associated with the spatial distribution of conflict events across the Sahel region between 2020 and 2024?
+
+## Data Sources
+
+This project uses three main data sources. Conflict events come from the UCDP Georeferenced Event Dataset, which provides point locations for conflict events along with attributes such as year, country, fatalities, and type of violence. Rainfall data come from CHIRPS v3.0 annual precipitation rasters for 2020–2024. Country boundaries come from GADM and are used to define the Sahel study region, specifically Burkina Faso, Mali, Niger, and Chad.
+
+## Data Import and Setup
+
+This section loads the R packages used for vector spatial data, raster data, mapping, and spatial regression. It also defines the file paths for the three main data sources used in the project: UCDP conflict event data, GADM country boundaries, and CHIRPS rainfall rasters.
+
+```{r}
+# Load packages used for spatial data, raster data, mapping, and analysis
+library(sf)
+library(readr)
+library(dplyr)
+library(terra)
+library(tidyverse)
+library(leaflet)
+library(exactextractr)
+```
+
+
+This chunk defines the file paths for the raw data sources. Keeping the paths in one place makes the code easier to update and helps confirm that the Quarto document can be rerun from the project folder.
+
+```{r}
+# Set file paths
+ucdp_path <- "data_raw/ucdp/GEDEvent_v25_1.csv"
+
+gadm_paths <- c(
+  "data_raw/gadm/gadm41_BFA.gpkg",
+  "data_raw/gadm/gadm41_MLI.gpkg",
+  "data_raw/gadm/gadm41_NER.gpkg",
+  "data_raw/gadm/gadm41_TCD.gpkg"
+)
+
+chirps_paths <- c(
+  "data_raw/chirps/chirps-v3.0.2020.tif",
+  "data_raw/chirps/chirps-v3.0.2021.tif",
+  "data_raw/chirps/chirps-v3.0.2022.tif",
+  "data_raw/chirps/chirps-v3.0.2023.tif",
+  "data_raw/chirps/chirps-v3.0.2024.tif"
+)
+```
+
+Before importing the data, I check that each file path exists. This helps catch missing files or folder path issues before running the full analysis.
+
+```{r}
+# Check that all files exist before importing
+all_files <- c(ucdp_path, gadm_paths, chirps_paths)
+
+file_check <- tibble(
+  file = all_files,
+  exists = file.exists(all_files)
+)
+
+file_check
+```
+
+This chunk imports the UCDP Georeferenced Event Dataset and previews the main columns used in the analysis. The key variables are country, year, latitude, longitude, fatalities, and type of violence.
+
+```{r}
+# Import UCDP conflict event data
+ucdp <- read_csv(ucdp_path)
+
+# Quick check of key columns
+ucdp %>%
+  select(country, year, latitude, longitude, best, type_of_violence) %>%
+  head()
+```
+
+This chunk converts the UCDP conflict events into an `sf` point layer using longitude and latitude coordinates. I then filter the data to 2020–2024 so the conflict data match the same time period as the CHIRPS rainfall rasters.
+
+```{r}
+# Convert UCDP conflict data into sf point data
+ucdp_sf <- st_as_sf(
+  ucdp,
+  coords = c("longitude", "latitude"),
+  crs = 4326,
+  remove = FALSE
+)
+
+# Keep conflict events from the same period as rainfall data
+ucdp_2020_2024 <- ucdp_sf %>%
+  filter(year >= 2020, year <= 2024)
+```
+
+This section imports national boundary polygons from GADM for the Sahel study area. I combine the countries into one object and dissolve them into a single study region boundary, which is later used to clip rainfall data and limit conflict events to the study area.
+
+```{r}
+# Import GADM country boundary files
+gadm_list <- lapply(
+  gadm_paths,
+  st_read,
+  layer = "ADM_ADM_0",
+  quiet = TRUE
+)
+
+# Combine country boundaries into one object
+sahel_countries <- bind_rows(gadm_list)
+
+# Dissolve countries into one study region boundary
+sahel_region <- sahel_countries %>%
+  summarise() %>%
+  st_make_valid()
+```
+
+This section imports CHIRPS annual rainfall rasters for 2020–2024. I remove invalid negative raster values, average the annual rasters into one mean rainfall surface, and crop the raster to the Sahel study area.
+
+```{r}
+# Import CHIRPS annual rainfall rasters
+rainfall_stack <- rast(chirps_paths)
+
+# Set invalid CHIRPS values to NA
+rainfall_stack[rainfall_stack < 0] <- NA
+
+# Average rainfall across 2020-2024
+rainfall_mean <- mean(rainfall_stack)
+
+# Crop rainfall raster to the Sahel study region
+rainfall_sahel <- crop(
+  rainfall_mean,
+  vect(sahel_region)
+)
+```
+
+This chunk keeps only UCDP conflict events that fall inside the Sahel study region. This ensures that later analysis only includes events within the selected study area.
+
+```{r}
+# Keep only UCDP events that fall inside the Sahel study area
+sahel_conflict <- st_intersection(
+  ucdp_2020_2024,
+  sahel_region
+)
+```
+
+These maps are diagnostic checks to confirm that the conflict points, country boundaries, and rainfall raster align correctly. They are not final presentation maps, but they help verify that the spatial data were imported and processed correctly.
+
+```{r}
+# Basic test plots
+plot(st_geometry(sahel_region), main = "Sahel Study Region")
+plot(st_geometry(sahel_conflict), add = TRUE, col = "red", pch = 16, cex = 0.3)
+```
+
+```{r}
+# Map color palettes
+
+# Rainfall: low rainfall = light yellow, high rainfall = darker blue/green
+rainfall_colors <- hcl.colors(20, "YlGnBu", rev = TRUE)
+
+# Conflict counts: muted rose/red scale, high conflict = darker
+conflict_palette <- function(n) {
+  colorRampPalette(
+    c("#fff5f5", "#f4c2c2", "#df8f8f", "#b94a5a", "#7f1d3a")
+  )(n)
+}
+
+# Residuals: softer diverging palette for negative vs positive residuals
+residual_palette <- function(n) hcl.colors(n, "Purple-Green", rev = FALSE)
+```
+
+```{r}
+plot(
+  rainfall_mean,
+  main = "Average Annual Rainfall Across Africa, 2020-2024",
+  col = rainfall_colors
+)
+
+plot(
+  st_geometry(sahel_region),
+  add = TRUE,
+  border = "red",
+  lwd = 2
+)
+```
+
+```{r}
+plot(
+  rainfall_sahel,
+  main = "Average Annual Rainfall in the Study Area, 2020-2024",
+  col = rainfall_colors
+)
+```
+
+## Preparing the Data
+
+This section creates the grid-based unit of analysis. Because grid creation and spatial weights rely on distance, I first project the study area and conflict points from latitude/longitude coordinates into a projected CRS.
+
+```{r}
+# Project data into a projected CRS for distance/grid analysis
+sahel_region_proj <- st_transform(sahel_region, 3857)
+
+sahel_conflict_proj <- st_transform(
+  sahel_conflict,
+  3857
+)
+```
+
+This chunk creates a hexagonal grid over the Sahel study region with grid cells approximately 100 km across. This creates a subnational unit of analysis while avoiding country-level aggregation.
+
+```{r}
+# Create 100km grid cells
+sahel_grid <- st_make_grid(
+  sahel_region_proj,
+  cellsize = 100000,
+  square = FALSE
+)
+```
+
+```{r}
+sahel_grid <- st_sf(
+  grid_id = 1:length(sahel_grid),
+  geometry = sahel_grid
+)
+```
+
+```{r}
+sahel_grid <- st_intersection(
+  sahel_grid,
+  sahel_region_proj
+)
+```
+
+```{r}
+plot(st_geometry(sahel_grid),
+     border = "gray")
+
+plot(st_geometry(sahel_conflict_proj),
+     add = TRUE,
+     col = "red",
+     pch = 16,
+     cex = 0.3)
+```
+
+## Aggregate Conflict Events to Grid Cells
+
+This section aggregates UCDP conflict event points to the hexagonal grid cells. Each conflict event is assigned to the grid cell it falls within, and then the number of events in each cell is counted. This count becomes the dependent variable in the regression models.
+
+```{r}
+# Count conflict events per grid cell
+# Spatial join conflict events to grid cells
+conflict_join <- st_join(
+  sahel_conflict_proj,
+  sahel_grid,
+  join = st_within
+)
+
+# Count conflict events per grid cell
+conflict_counts <- conflict_join %>%
+  st_drop_geometry() %>%
+  count(grid_id, name = "conflict_count")
+
+# Attach conflict counts back to spatial grid
+sahel_grid <- sahel_grid %>%
+  left_join(conflict_counts, by = "grid_id") %>%
+  mutate(
+    conflict_count = if_else(
+      is.na(conflict_count),
+      0L,
+      conflict_count
+    )
+  )
+```
+
+```{r}
+plot(
+  sahel_grid["conflict_count"],
+  main = "Conflict Events Per Grid Cell",
+  pal = conflict_palette,
+  border = "gray80",
+  lwd = 0.3
+)
+```
+
+## Zonal Statistics
+
+This section uses zonal statistics to calculate average CHIRPS rainfall within each grid cell. Because CHIRPS is a raster dataset and the grid is a polygon layer, the raster values are summarized inside each grid polygon. The result is one average rainfall value for each grid cell, which becomes the main independent variable in the analysis.
+
+```{r}
+# Transform the grid to match the CHIRPS rainfall raster CRS
+# This is only used for raster extraction, while the original projected grid
+# is kept for spatial weights and regression.
+sahel_grid_rainfall_crs <- st_transform(
+  sahel_grid,
+  crs = terra::crs(rainfall_sahel)
+)
+
+# Extract average rainfall for each grid cell using zonal statistics
+rainfall_extract <- exact_extract(
+  rainfall_sahel,
+  sahel_grid_rainfall_crs,
+  "mean",
+  progress = FALSE
+)
+```
+
+```{r}
+# Add rainfall values to grid
+sahel_grid$rainfall <- rainfall_extract
+```
+
+```{r}
+summary(sahel_grid$rainfall)
+```
+
+```{r}
+plot(
+  sahel_grid["rainfall"],
+  main = "Average Rainfall Per Grid Cell",
+  pal = function(n) hcl.colors(n, "YlGnBu", rev = TRUE),
+  border = "gray80",
+  lwd = 0.3
+)
+```
+
+## OLS Regression
+
+This section runs the baseline OLS regression. The model tests whether average rainfall within a grid cell predicts the number of conflict events in that grid cell.
+
+```{r}
+# Basic OLS regression
+ols_model <- lm(
+  conflict_count ~ rainfall,
+  data = sahel_grid
+)
+
+summary(ols_model)
+```
+
+```{r}
+# Save OLS residuals
+sahel_grid$ols_residuals <- residuals(ols_model)
+```
+
+```{r}
+residual_limit <- max(abs(sahel_grid$ols_residuals), na.rm = TRUE)
+
+residual_breaks <- seq(
+  -residual_limit,
+  residual_limit,
+  length.out = 8
+)
+
+plot(
+  sahel_grid["ols_residuals"],
+  main = "OLS Residuals",
+  breaks = residual_breaks,
+  pal = residual_palette,
+  border = "gray80",
+  lwd = 0.3
+)
+```
+
+The OLS model provides the baseline relationship before accounting for spatial dependence. The model finds a statistically significant positive relationship between average rainfall and conflict counts, but the adjusted R² is only 0.02854. This means rainfall is associated with conflict in the simple model, but rainfall alone explains only a small share of the variation in conflict across grid cells.
+
+## Spatial Autocorrelation
+
+This section creates the spatial neighbor structure and row-standardized spatial weights. These weights define which grid cells are considered neighbors and are used for Moran’s I, the spatial lag model, and the spatial error model.
+
+```{r}
+library(spdep)
+# Create spatial neighbors based on shared borders
+neighbors <- poly2nb(sahel_grid)
+
+# Convert neighbors into spatial weights
+weights <- nb2listw(
+  neighbors,
+  style = "W",
+  zero.policy = TRUE
+)
+```
+
+Moran’s I tests whether the OLS residuals are spatially autocorrelated. If residuals are clustered, then OLS is likely missing spatial structure and spatial regression models are justified.
+
+```{r}
+# Moran's I test on OLS residuals
+moran_test <- moran.test(
+  sahel_grid$ols_residuals,
+  weights,
+  zero.policy = TRUE
+)
+
+moran_test
+```
+
+Moran’s I shows strong spatial autocorrelation in the OLS residuals, with a Moran’s I value of 0.631 and a p-value below 2.2e-16. This indicates that the OLS model leaves substantial spatial clustering unexplained, which justifies moving to spatial lag and spatial error models.
+
+## Spatial Lag and Error Models
+
+The spatial lag model tests whether conflict counts in neighboring grid cells help predict conflict counts in each cell. This captures the possibility that conflict is spatially clustered or influenced by nearby conflict activity.
+
+```{r}
+library(spatialreg)
+lag_model <- spatialreg::lagsarlm(
+  conflict_count ~ rainfall,
+  data = sahel_grid,
+  listw = weights,
+  zero.policy = TRUE
+)
+
+summary(lag_model)
+```
+
+The spatial error model tests whether omitted spatially clustered factors are influencing conflict counts. This is useful if conflict patterns are shaped by unobserved regional processes rather than rainfall alone.
+
+```{r}
+error_model <- spatialreg::errorsarlm(
+  conflict_count ~ rainfall,
+  data = sahel_grid,
+  listw = weights,
+  zero.policy = TRUE
+)
+
+summary(error_model)
+```
+
+This chunk compares model fit using AIC. Lower AIC values indicate better-fitting models, so this comparison helps evaluate whether the spatial models improve on the OLS baseline.
+
+```{r}
+AIC(ols_model, lag_model, error_model)
+```
+
+The model comparison shows that both spatial models fit the data much better than the OLS model. Adjusted R² is reported for the OLS model, while AIC is used to compare all three models because the spatial lag and spatial error models do not report adjusted R² in the same way in this R output.
+
+| Model | Rainfall Coefficient | Rainfall p-value | Spatial Lag/Error Coefficient | Adjusted R² | AIC | Key Interpretation |
+|-----------|----------:|----------:|----------:|----------:|----------:|-----------|
+| OLS | 0.008287 | 0.0000227 | — | 0.02854 | 5084.056 | Rainfall is statistically significant, but explanatory power is low |
+| Spatial Lag | 0.001364 | 0.273 | rho = 0.789, p \< 0.001 | — | 4654.130 | Rainfall is no longer significant once neighboring conflict patterns are included |
+| Spatial Error | 0.005293 | 0.306 | lambda = 0.790, p \< 0.001 | — | 4654.297 | Rainfall is no longer significant once spatially clustered omitted factors are modeled |
+
+The expanded results table shows that rainfall appears significant in the OLS model, but the model explains very little variation in conflict counts. Once spatial dependence is included, rainfall is no longer statistically significant. The spatial lag and spatial error models both have much lower AIC values than OLS, and their spatial dependence terms are highly significant, suggesting that conflict clustering is a much stronger feature of the data than rainfall alone.
+
+The spatial lag model fits slightly better than the spatial error model based on AIC, although the difference is small. Substantively, this makes sense because conflict events can spill over across nearby grid cells and national borders, meaning conflict in one area may help predict conflict in neighboring areas. The spatial error model is also plausible because omitted regional factors may be spatially clustered. One possible missing variable is migration or displacement, which my Hydropolitics: Water Policy and Conflict professor, Dr. Michael Tiboris, suggested could matter in conflict analysis. Migration could affect where conflict appears because population movement may place stress on receiving communities, change local resource competition, or reflect insecurity that is already spreading across nearby areas.
+
+## Map Interpretation
+
+The rainfall map shows a clear north-south rainfall gradient across the study area, with drier areas toward the northern Sahel and wetter areas farther south. The conflict count map shows that conflict events are not evenly distributed across the region, but instead cluster heavily in certain grid cells. The OLS residual map shows remaining spatial clustering after the simple regression model, which supports the use of Moran’s I and spatial regression models.
+
+## Initial Findings
+
+The OLS model finds a statistically significant positive relationship between average rainfall and conflict counts, but the adjusted R² is low, suggesting rainfall alone explains only a small share of the variation in conflict across grid cells. Moran’s I shows strong spatial autocorrelation in the OLS residuals, indicating that the non-spatial model leaves substantial spatial clustering unexplained.
+
+After accounting for spatial dependence using spatial lag and spatial error models, rainfall is no longer statistically significant. In the spatial lag model, the rainfall p-value is 0.273, and in the spatial error model, the rainfall p-value is 0.306. However, the spatial dependence parameters remain highly significant in both models, with rho = 0.789 in the spatial lag model and lambda = 0.790 in the spatial error model.
+
+Overall, the results suggest that conflict patterns in the Sahel are better explained by regional clustering, neighboring conflict activity, or omitted spatial factors than by rainfall variation alone. This does not mean rainfall is irrelevant, but it does suggest that a simple rainfall-conflict relationship is not enough to explain the spatial distribution of conflict events in this analysis.
+
+## Conclusion
+
+This project finds that average rainfall is associated with conflict counts in a simple OLS model, but the relationship does not hold once spatial dependence is included. The strong Moran’s I result and the improved AIC values for the spatial lag and spatial error models show that conflict events are highly spatially clustered. Overall, the findings suggest that conflict patterns in the Sahel are better explained by regional clustering, neighboring conflict activity, or omitted spatial factors than by rainfall variation alone. This is useful because the expected rainfall-conflict relationship appears in the simple OLS model, but weakens once spatial dependence is modeled. Because the spatial lag model has the lowest AIC, I interpret the results as slightly more consistent with conflict spillover across neighboring areas than with rainfall alone, though omitted spatially clustered factors such as migration, displacement, state capacity, or armed group presence likely still matter.
